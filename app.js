@@ -1,0 +1,1334 @@
+
+/* ============================================================
+   ClinicFinance – app.js v2.0
+   Backend: Supabase (Auth + PostgreSQL com RLS)
+   localStorage: apenas tema claro/escuro
+   ============================================================ */
+
+/* ══════════════════════════════════════════════════════════════
+   CONFIGURAÇÃO SUPABASE
+   Preencha com seus dados do projeto em https://supabase.com
+   ══════════════════════════════════════════════════════════════ */
+const SUPABASE_URL = 'https://aqfdldzszoplimzhkmwc.supabase.co';
+const SUPABASE_KEY = 'SUA_PUBLISHABLE_KEY_AQUI'; // Substitua pela sua anon/public key
+
+// Inicializa cliente Supabase
+const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// ─── Estado Global ────────────────────────────────────────────
+let currentUser   = null;
+let currentPage   = 'dashboard';
+let sortState     = { table: '', key: '', asc: true };
+let charts        = {};
+let notifications = [];
+let allEntradas   = [];  // cache local para performance
+let allSaidas     = [];
+let allAgenda     = [];
+let reciboData    = null;
+let deferredPWA   = null;
+
+// ─── INICIALIZAÇÃO ────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', async () => {
+  // Restaurar tema antes de mostrar qualquer coisa
+  const theme = localStorage.getItem('cf_theme');
+  if (theme) document.documentElement.setAttribute('data-theme', theme);
+
+  // Registrar Service Worker (PWA)
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  // Capturar evento de instalação PWA
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    deferredPWA = e;
+    if (!localStorage.getItem('cf_pwa_dismissed')) {
+      setTimeout(() => document.getElementById('pwaInstallBanner').classList.remove('hidden'), 3000);
+    }
+  });
+
+  // Verificar sessão existente
+  const { data: { session } } = await supabase.auth.getSession();
+
+  if (session) {
+    currentUser = session.user;
+    await bootApp();
+  } else {
+    hideSplash();
+    showAuthScreen();
+  }
+
+  // Listener de mudança de autenticação
+  supabase.auth.onAuthStateChange(async (event, session) => {
+    if (event === 'SIGNED_IN' && session) {
+      currentUser = session.user;
+    } else if (event === 'SIGNED_OUT') {
+      currentUser = null;
+    }
+  });
+
+  // Fechar painel de notificações ao clicar fora
+  document.addEventListener('click', e => {
+    const panel = document.getElementById('notifPanel');
+    const bell  = document.querySelector('.notification-bell');
+    if (panel && !panel.classList.contains('hidden') &&
+        !panel.contains(e.target) && !bell?.contains(e.target)) {
+      panel.classList.add('hidden');
+    }
+  });
+});
+
+function hideSplash() {
+  const splash = document.getElementById('splashScreen');
+  if (splash) splash.style.display = 'none';
+}
+
+function showAuthScreen() {
+  document.getElementById('loginScreen').classList.remove('hidden');
+  document.getElementById('app').classList.add('hidden');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  HELPERS DE UI
+// ═══════════════════════════════════════════════════════════════
+function showLoader()  { document.getElementById('pageLoader').classList.remove('hidden'); }
+function hideLoader()  { document.getElementById('pageLoader').classList.add('hidden'); }
+
+function showToast(msg, type = '') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = `toast ${type}`;
+  el.classList.remove('hidden');
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.add('hidden'), 3000);
+}
+
+function showError(el, msg) {
+  el.textContent = msg;
+  el.className = 'auth-error';
+  el.classList.remove('hidden');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  AUTH – LOGIN
+// ═══════════════════════════════════════════════════════════════
+function showForm(id) {
+  ['loginForm','registerForm','resetForm'].forEach(f => document.getElementById(f).classList.add('hidden'));
+  document.getElementById(id).classList.remove('hidden');
+}
+
+async function handleLogin() {
+  const email    = document.getElementById('loginEmail').value.trim();
+  const password = document.getElementById('loginPassword').value;
+  const errEl    = document.getElementById('loginError');
+
+  if (!email || !password) { showError(errEl, 'Preencha todos os campos.'); return; }
+
+  showLoader();
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+  hideLoader();
+
+  if (error) { showError(errEl, traduzirErroAuth(error.message)); return; }
+
+  currentUser = data.user;
+  await bootApp();
+}
+
+// ─── CADASTRO ────────────────────────────────────────────────
+async function handleRegister() {
+  const clinic   = document.getElementById('regClinic').value.trim();
+  const email    = document.getElementById('regEmail').value.trim();
+  const password = document.getElementById('regPassword').value;
+  const errEl    = document.getElementById('registerError');
+
+  if (!clinic || !email || !password) { showError(errEl, 'Preencha todos os campos.'); return; }
+  if (password.length < 6)            { showError(errEl, 'Senha mínima: 6 caracteres.'); return; }
+
+  showLoader();
+  const { data, error } = await supabase.auth.signUp({ email, password });
+  hideLoader();
+
+  if (error) { showError(errEl, traduzirErroAuth(error.message)); return; }
+
+  // Salvar nome da clínica no perfil
+  if (data.user) {
+    await supabase.from('profiles').upsert({ id: data.user.id, nome_clinica: clinic });
+    currentUser = data.user;
+    currentUser.clinic = clinic;
+    await bootApp();
+  } else {
+    // Supabase com confirmação de e-mail habilitada
+    const msgEl = document.getElementById('registerError');
+    msgEl.className = 'auth-error success';
+    msgEl.textContent = 'Conta criada! Verifique seu e-mail para confirmar.';
+    msgEl.classList.remove('hidden');
+  }
+}
+
+// ─── RECUPERAÇÃO DE SENHA ────────────────────────────────────
+async function handleReset() {
+  const email = document.getElementById('resetEmail').value.trim();
+  const msgEl = document.getElementById('resetMsg');
+
+  if (!email) { showError(msgEl, 'Digite seu e-mail.'); return; }
+
+  showLoader();
+  const { error } = await supabase.auth.resetPasswordForEmail(email, {
+    redirectTo: window.location.origin + window.location.pathname
+  });
+  hideLoader();
+
+  if (error) { showError(msgEl, traduzirErroAuth(error.message)); return; }
+  msgEl.className = 'auth-error success';
+  msgEl.textContent = 'Link de recuperação enviado para seu e-mail!';
+  msgEl.classList.remove('hidden');
+}
+
+// ─── LOGOUT ──────────────────────────────────────────────────
+async function handleLogout() {
+  showLoader();
+  await supabase.auth.signOut();
+  hideLoader();
+  currentUser  = null;
+  allEntradas  = [];
+  allSaidas    = [];
+  allAgenda    = [];
+  destroyCharts();
+  document.getElementById('app').classList.add('hidden');
+  showAuthScreen();
+  showForm('loginForm');
+}
+
+function traduzirErroAuth(msg) {
+  if (msg.includes('Invalid login'))    return 'E-mail ou senha inválidos.';
+  if (msg.includes('User already'))     return 'Este e-mail já está cadastrado.';
+  if (msg.includes('Password should'))  return 'Senha muito fraca.';
+  if (msg.includes('Invalid email'))    return 'E-mail inválido.';
+  if (msg.includes('Email not confirmed')) return 'Confirme seu e-mail antes de entrar.';
+  return msg;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  BOOT – Carrega app após autenticação
+// ═══════════════════════════════════════════════════════════════
+async function bootApp() {
+  // Buscar nome da clínica do perfil
+  if (currentUser) {
+    const { data: profile } = await supabase.from('profiles').select('nome_clinica').eq('id', currentUser.id).single();
+    currentUser.clinic = profile?.nome_clinica || currentUser.email;
+  }
+
+  document.getElementById('loginScreen').classList.add('hidden');
+  document.getElementById('sidebarUser').textContent = currentUser?.clinic || currentUser?.email || '';
+  document.getElementById('app').classList.remove('hidden');
+  hideSplash();
+
+  // Carregar todos os dados do Supabase
+  await loadAllData();
+
+  setDefaultDates();
+  navigate('dashboard');
+  updateNotifBadge();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  DATA LAYER – Supabase
+// ═══════════════════════════════════════════════════════════════
+async function loadAllData() {
+  showLoader();
+  const [resE, resS, resA] = await Promise.all([
+    supabase.from('entradas').select('*').eq('user_id', currentUser.id).order('data', { ascending: false }),
+    supabase.from('saidas').select('*').eq('user_id', currentUser.id).order('data', { ascending: false }),
+    supabase.from('agenda').select('*').eq('user_id', currentUser.id).order('data_hora', { ascending: true }),
+  ]);
+
+  // Normaliza campos: Supabase usa snake_case, sistema usa obs
+  allEntradas = (resE.data || []).map(normalizeEntrada);
+  allSaidas   = (resS.data || []).map(normalizeSaida);
+  allAgenda   = (resA.data || []).map(normalizeAgenda);
+  hideLoader();
+}
+
+// Normaliza registro de entrada vindo do Supabase
+function normalizeEntrada(r) {
+  return {
+    id:           r.id,
+    data:         r.data,
+    cliente:      r.cliente,
+    procedimento: r.procedimento,
+    pagamento:    r.pagamento,
+    valor:        Number(r.valor),
+    obs:          r.observacoes || '',
+  };
+}
+function normalizeSaida(r) {
+  return {
+    id:        r.id,
+    data:      r.data,
+    descricao: r.descricao,
+    categoria: r.categoria,
+    pagamento: r.pagamento,
+    valor:     Number(r.valor),
+    obs:       r.observacoes || '',
+  };
+}
+function normalizeAgenda(r) {
+  return {
+    id:           r.id,
+    data_hora:    r.data_hora,
+    cliente:      r.cliente,
+    procedimento: r.procedimento,
+    obs:          r.observacoes || '',
+  };
+}
+
+// ─── CRUD ENTRADAS ────────────────────────────────────────────
+async function dbInsertEntrada(d) {
+  const { data, error } = await supabase.from('entradas').insert({
+    user_id: currentUser.id,
+    data:         d.data,
+    cliente:      d.cliente,
+    procedimento: d.procedimento,
+    pagamento:    d.pagamento,
+    valor:        d.valor,
+    observacoes:  d.obs || null,
+  }).select().single();
+  if (error) throw error;
+  return normalizeEntrada(data);
+}
+
+async function dbUpdateEntrada(id, d) {
+  const { error } = await supabase.from('entradas').update({
+    data:         d.data,
+    cliente:      d.cliente,
+    procedimento: d.procedimento,
+    pagamento:    d.pagamento,
+    valor:        d.valor,
+    observacoes:  d.obs || null,
+  }).eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+}
+
+async function dbDeleteEntrada(id) {
+  const { error } = await supabase.from('entradas').delete().eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+}
+
+// ─── CRUD SAÍDAS ─────────────────────────────────────────────
+async function dbInsertSaida(d) {
+  const { data, error } = await supabase.from('saidas').insert({
+    user_id:     currentUser.id,
+    data:        d.data,
+    descricao:   d.descricao,
+    categoria:   d.categoria,
+    pagamento:   d.pagamento,
+    valor:       d.valor,
+    observacoes: d.obs || null,
+  }).select().single();
+  if (error) throw error;
+  return normalizeSaida(data);
+}
+
+async function dbUpdateSaida(id, d) {
+  const { error } = await supabase.from('saidas').update({
+    data:        d.data,
+    descricao:   d.descricao,
+    categoria:   d.categoria,
+    pagamento:   d.pagamento,
+    valor:       d.valor,
+    observacoes: d.obs || null,
+  }).eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+}
+
+async function dbDeleteSaida(id) {
+  const { error } = await supabase.from('saidas').delete().eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+}
+
+// ─── CRUD AGENDA ──────────────────────────────────────────────
+async function dbInsertAgenda(d) {
+  const { data, error } = await supabase.from('agenda').insert({
+    user_id:      currentUser.id,
+    data_hora:    d.data_hora,
+    cliente:      d.cliente,
+    procedimento: d.procedimento,
+    observacoes:  d.obs || null,
+  }).select().single();
+  if (error) throw error;
+  return normalizeAgenda(data);
+}
+
+async function dbUpdateAgenda(id, d) {
+  const { error } = await supabase.from('agenda').update({
+    data_hora:    d.data_hora,
+    cliente:      d.cliente,
+    procedimento: d.procedimento,
+    observacoes:  d.obs || null,
+  }).eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+}
+
+async function dbDeleteAgenda(id) {
+  const { error } = await supabase.from('agenda').delete().eq('id', id).eq('user_id', currentUser.id);
+  if (error) throw error;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  NAVIGATION
+// ═══════════════════════════════════════════════════════════════
+function navigate(page) {
+  currentPage = page;
+  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.page === page));
+  document.querySelectorAll('.page').forEach(el => el.classList.remove('active'));
+  document.getElementById(`page-${page}`).classList.add('active');
+
+  const titles = { dashboard:'Dashboard', entradas:'Entradas', saidas:'Saídas', agenda:'Agenda', relatorios:'Relatórios' };
+  document.getElementById('pageTitle').textContent = titles[page] || page;
+
+  closeSidebar();
+
+  switch(page) {
+    case 'dashboard':  updateDashboard(); break;
+    case 'entradas':   renderEntradas();  break;
+    case 'saidas':     renderSaidas();    break;
+    case 'agenda':     renderAgenda();    break;
+    case 'relatorios': initReportDates(); break;
+  }
+}
+
+function openSidebar() {
+  document.getElementById('sidebar').style.transform = 'translateX(0)';
+  document.getElementById('sidebarOverlay').classList.add('active');
+}
+function closeSidebar() {
+  document.getElementById('sidebar').style.transform = '';
+  document.getElementById('sidebarOverlay').classList.remove('active');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  DASHBOARD
+// ═══════════════════════════════════════════════════════════════
+function setDefaultDates() {
+  const now = new Date();
+  const monthSel = document.getElementById('dashMonth');
+  const yearSel  = document.getElementById('dashYear');
+  if (monthSel.options.length > 0) return; // já populado
+
+  const months = ['Janeiro','Fevereiro','Março','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+  months.forEach((m, i) => {
+    const opt = document.createElement('option');
+    opt.value = String(i + 1).padStart(2, '0');
+    opt.textContent = m;
+    if (i === now.getMonth()) opt.selected = true;
+    monthSel.appendChild(opt);
+  });
+  for (let y = now.getFullYear(); y >= now.getFullYear() - 4; y--) {
+    const opt = document.createElement('option');
+    opt.value = y; opt.textContent = y;
+    if (y === now.getFullYear()) opt.selected = true;
+    yearSel.appendChild(opt);
+  }
+}
+
+function getSelectedPeriod() {
+  const m = document.getElementById('dashMonth')?.value || String(new Date().getMonth() + 1).padStart(2,'0');
+  const y = document.getElementById('dashYear')?.value  || String(new Date().getFullYear());
+  return { m, y: String(y) };
+}
+
+function updateDashboard() {
+  const { m, y } = getSelectedPeriod();
+  const prefix    = `${y}-${m}`;
+
+  const thisEntradas = allEntradas.filter(e => e.data.startsWith(prefix));
+  const thisSaidas   = allSaidas.filter(s => s.data.startsWith(prefix));
+
+  const totalE = sum(thisEntradas, 'valor');
+  const totalS = sum(thisSaidas, 'valor');
+  const lucro  = totalE - totalS;
+  const saldo  = sum(allEntradas, 'valor') - sum(allSaidas, 'valor');
+  const count  = thisEntradas.length + thisSaidas.length;
+
+  document.getElementById('kpiEntradas').textContent = formatMoney(totalE);
+  document.getElementById('kpiSaidas').textContent   = formatMoney(totalS);
+  document.getElementById('kpiLucro').textContent    = formatMoney(lucro);
+  document.getElementById('kpiSaldo').textContent    = formatMoney(saldo);
+  document.getElementById('kpiCount').textContent    = count;
+
+  // Tendência vs mês anterior
+  const pm  = m === '01' ? '12' : String(parseInt(m) - 1).padStart(2, '0');
+  const py  = m === '01' ? String(parseInt(y) - 1) : y;
+  const lp  = `${py}-${pm}`;
+  const prevE = sum(allEntradas.filter(e => e.data.startsWith(lp)), 'valor');
+  const prevS = sum(allSaidas.filter(s => s.data.startsWith(lp)), 'valor');
+
+  setTrend('kpiEntradasTrend', totalE, prevE);
+  setTrend('kpiSaidasTrend', totalS, prevS);
+  setTrend('kpiLucroTrend', lucro, prevE - prevS);
+
+  renderCharts(y);
+  renderRecentTable(prefix);
+}
+
+function setTrend(elId, curr, prev) {
+  const el = document.getElementById(elId);
+  if (!el || prev === 0) { if(el) el.textContent = ''; return; }
+  const pct = (((curr - prev) / prev) * 100).toFixed(1);
+  const up  = curr >= prev;
+  el.textContent  = `${up ? '▲' : '▼'} ${Math.abs(pct)}% vs mês anterior`;
+  el.className    = 'kpi-trend ' + (up ? 'trend-up' : 'trend-down');
+}
+
+function renderCharts(year) {
+  destroyCharts();
+
+  const monthLabels = ['Jan','Fev','Mar','Abr','Mai','Jun','Jul','Ago','Set','Out','Nov','Dez'];
+  const eByMonth = Array(12).fill(0);
+  const sByMonth = Array(12).fill(0);
+
+  allEntradas.filter(e => e.data.startsWith(year)).forEach(e => {
+    const mi = parseInt(e.data.split('-')[1]) - 1;
+    eByMonth[mi] += e.valor;
+  });
+  allSaidas.filter(s => s.data.startsWith(year)).forEach(s => {
+    const mi = parseInt(s.data.split('-')[1]) - 1;
+    sByMonth[mi] += s.valor;
+  });
+
+  const lucroByMonth = eByMonth.map((e, i) => e - sByMonth[i]);
+
+  const textColor = getComputedStyle(document.documentElement).getPropertyValue('--text-muted').trim();
+  const gridColor = getComputedStyle(document.documentElement).getPropertyValue('--border').trim();
+
+  const baseOpts = {
+    responsive: true,
+    maintainAspectRatio: true,
+    plugins: {
+      legend: { labels: { font: { family: 'Inter', size: 11 }, color: textColor } },
+      tooltip: { callbacks: { label: ctx => `  ${formatMoney(ctx.raw)}` } }
+    },
+    scales: {
+      x: { grid: { color: gridColor }, ticks: { color: textColor, font: { family: 'Inter', size: 10 } } },
+      y: { grid: { color: gridColor }, ticks: { color: textColor, font: { family: 'Inter', size: 10 },
+           callback: v => 'R$' + (v >= 1000 ? (v/1000).toFixed(0)+'k' : v) } }
+    }
+  };
+
+  // Chart 1 – Compare
+  charts.compare = new Chart(document.getElementById('chartCompare'), {
+    type: 'bar',
+    data: {
+      labels: monthLabels,
+      datasets: [
+        { label: 'Entradas', data: eByMonth, backgroundColor: 'rgba(29,107,58,.7)', borderRadius: 4 },
+        { label: 'Saídas',   data: sByMonth, backgroundColor: 'rgba(139,26,26,.7)', borderRadius: 4 },
+      ]
+    },
+    options: { ...baseOpts, plugins: { ...baseOpts.plugins } }
+  });
+
+  // Chart 2 – Lucro
+  charts.lucro = new Chart(document.getElementById('chartLucro'), {
+    type: 'line',
+    data: {
+      labels: monthLabels,
+      datasets: [{
+        label: 'Lucro', data: lucroByMonth,
+        borderColor: '#C9A84C', backgroundColor: 'rgba(201,168,76,.1)',
+        fill: true, tension: .4,
+        pointBackgroundColor: '#C9A84C', pointRadius: 4,
+      }]
+    },
+    options: { ...baseOpts, plugins: { ...baseOpts.plugins, legend: { display: false } } }
+  });
+
+  // Chart 3 – Categorias
+  const catMap = {};
+  allSaidas.filter(s => s.data.startsWith(year)).forEach(s => {
+    catMap[s.categoria] = (catMap[s.categoria] || 0) + s.valor;
+  });
+  const catColors = ['#C9A84C','#A6852D','#E8D08A','#6B7280','#9CA3AF','#374151','#D1A54A','#F59E0B','#92400E','#1F2937'];
+  charts.categorias = new Chart(document.getElementById('chartCategorias'), {
+    type: 'doughnut',
+    data: {
+      labels: Object.keys(catMap),
+      datasets: [{ data: Object.values(catMap), backgroundColor: catColors, borderWidth: 2, borderColor: 'var(--surface)' }]
+    },
+    options: {
+      responsive: true, maintainAspectRatio: true,
+      plugins: { legend: { position: 'bottom', labels: { font: { family: 'Inter', size: 10 }, color: textColor, boxWidth: 10 } } }
+    }
+  });
+}
+
+function destroyCharts() {
+  Object.values(charts).forEach(c => { try { c.destroy(); } catch {} });
+  charts = {};
+}
+
+function renderRecentTable(prefix) {
+  const all = [
+    ...allEntradas.filter(e => e.data.startsWith(prefix)).map(e => ({ ...e, tipo: 'entrada', desc: `${e.cliente} – ${e.procedimento}` })),
+    ...allSaidas.filter(s => s.data.startsWith(prefix)).map(s => ({ ...s, tipo: 'saida', desc: s.descricao })),
+  ].sort((a, b) => new Date(b.data) - new Date(a.data)).slice(0, 10);
+
+  // Mobile cards
+  const cards = document.getElementById('recentCards');
+  // Desktop table
+  const tbody = document.getElementById('recentBody');
+
+  if (!all.length) {
+    const empty = '<p style="color:var(--text-muted);text-align:center;padding:1.5rem">Nenhum movimento neste mês.</p>';
+    if (cards) cards.innerHTML = empty;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:1.5rem">Nenhum movimento neste mês.</td></tr>`;
+    return;
+  }
+
+  if (cards) cards.innerHTML = all.map(r => `
+    <div class="record-card ${r.tipo}">
+      <div class="record-card-title">${r.tipo === 'entrada' ? r.cliente : r.descricao}</div>
+      <div class="record-card-value ${r.tipo === 'entrada' ? 'valor-pos' : 'valor-neg'}">${r.tipo === 'entrada' ? '+' : '-'}${formatMoney(r.valor)}</div>
+      <div class="record-card-sub">${fmtDate(r.data)} · ${r.tipo === 'entrada' ? r.procedimento : r.categoria}</div>
+    </div>`).join('');
+
+  if (tbody) tbody.innerHTML = all.map(r => `
+    <tr>
+      <td>${fmtDate(r.data)}</td>
+      <td>${r.desc}</td>
+      <td><span class="badge badge-${r.tipo}">${r.tipo === 'entrada' ? '↑ Entrada' : '↓ Saída'}</span></td>
+      <td class="${r.tipo === 'entrada' ? 'valor-pos' : 'valor-neg'}">${r.tipo === 'entrada' ? '+' : '-'}${formatMoney(r.valor)}</td>
+    </tr>`).join('');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  ENTRADAS
+// ═══════════════════════════════════════════════════════════════
+function renderEntradas() {
+  let data = [...allEntradas];
+
+  const search = document.getElementById('searchEntrada')?.value.toLowerCase() || '';
+  const from   = document.getElementById('filterEntradaFrom')?.value || '';
+  const to     = document.getElementById('filterEntradaTo')?.value   || '';
+  const proc   = document.getElementById('filterEntradaProc')?.value || '';
+
+  if (search) data = data.filter(e => e.cliente.toLowerCase().includes(search) || e.procedimento.toLowerCase().includes(search));
+  if (from)   data = data.filter(e => e.data >= from);
+  if (to)     data = data.filter(e => e.data <= to);
+  if (proc)   data = data.filter(e => e.procedimento === proc);
+
+  if (sortState.table === 'entradas') {
+    data.sort((a, b) => {
+      const va = a[sortState.key]; const vb = b[sortState.key];
+      return (va < vb ? -1 : va > vb ? 1 : 0) * (sortState.asc ? 1 : -1);
+    });
+  } else {
+    data.sort((a,b) => b.data.localeCompare(a.data));
+  }
+
+  // Atualizar datalist de procedimentos
+  const allProcs = [...new Set(allEntradas.map(e => e.procedimento))].sort();
+  const procSel  = document.getElementById('filterEntradaProc');
+  // Mantém apenas a opção "Todos" e depois adiciona
+  while (procSel.options.length > 1) procSel.remove(1);
+  allProcs.forEach(p => { const o = document.createElement('option'); o.textContent = p; procSel.appendChild(o); });
+
+  const cards  = document.getElementById('entradasCards');
+  const tbody  = document.getElementById('entradasBody');
+  const empty  = document.getElementById('entradasEmpty');
+  const footer = document.getElementById('entradasFooter');
+
+  if (!data.length) {
+    if (cards)  cards.innerHTML = '<p style="color:var(--text-muted);text-align:center;padding:1.5rem">Nenhuma entrada encontrada.</p>';
+    if (tbody)  tbody.innerHTML = '';
+    if (empty)  empty.classList.remove('hidden');
+    if (footer) footer.textContent = '';
+    return;
+  }
+  if (empty) empty.classList.add('hidden');
+
+  // Mobile cards
+  if (cards) cards.innerHTML = data.map(e => `
+    <div class="record-card entrada">
+      <div class="record-card-title">${e.cliente}</div>
+      <div class="record-card-value valor-pos">+${formatMoney(e.valor)}</div>
+      <div class="record-card-sub">${fmtDate(e.data)} · ${e.procedimento} · ${e.pagamento}</div>
+      ${e.obs ? `<div class="record-card-sub">${e.obs}</div>` : ''}
+      <div class="record-card-actions">
+        <button class="btn-ghost btn-sm" onclick="editEntrada(${e.id})">✎ Editar</button>
+        <button class="btn-ghost btn-sm" onclick="abrirRecibo(${e.id})">🖨 Recibo</button>
+        <button class="btn-ghost btn-sm" style="color:var(--saida-fg)" onclick="confirmDelete('entrada',${e.id})">🗑 Excluir</button>
+      </div>
+    </div>`).join('');
+
+  // Desktop table
+  if (tbody) tbody.innerHTML = data.map(e => `
+    <tr>
+      <td>${fmtDate(e.data)}</td>
+      <td><strong>${e.cliente}</strong>${e.obs ? `<br><small style="color:var(--text-muted)">${e.obs}</small>` : ''}</td>
+      <td><span class="badge badge-entrada">${e.procedimento}</span></td>
+      <td>${e.pagamento}</td>
+      <td class="valor-pos">${formatMoney(e.valor)}</td>
+      <td>
+        <div class="action-btns">
+          <button class="btn-icon" title="Editar" onclick="editEntrada(${e.id})">✎</button>
+          <button class="btn-icon" title="Recibo" onclick="abrirRecibo(${e.id})">🖨</button>
+          <button class="btn-icon" title="Excluir" onclick="confirmDelete('entrada',${e.id})">🗑</button>
+        </div>
+      </td>
+    </tr>`).join('');
+
+  const total = sum(data, 'valor');
+  if (footer) footer.innerHTML = `<span>${data.length} registro(s)</span><span><strong>Total: ${formatMoney(total)}</strong></span>`;
+}
+
+function openModal(id) {
+  document.getElementById(id).classList.remove('hidden');
+  if (id === 'modalEntrada') {
+    document.getElementById('entradaId').value = '';
+    document.getElementById('entradaData').value = todayStr();
+    ['entradaCliente','entradaValor','entradaProcedimento','entradaObs'].forEach(f => document.getElementById(f).value = '');
+    document.getElementById('entradaPagamento').value = '';
+    document.getElementById('modalEntradaTitle').textContent = 'Nova Entrada';
+    document.getElementById('entradaError').classList.add('hidden');
+  }
+  if (id === 'modalSaida') {
+    document.getElementById('saidaId').value = '';
+    document.getElementById('saidaData').value = todayStr();
+    ['saidaDescricao','saidaValor','saidaObs'].forEach(f => document.getElementById(f).value = '');
+    document.getElementById('saidaCategoria').value = '';
+    document.getElementById('saidaPagamento').value = '';
+    document.getElementById('modalSaidaTitle').textContent = 'Nova Saída';
+    document.getElementById('saidaError').classList.add('hidden');
+  }
+  if (id === 'modalAgenda') {
+    document.getElementById('agendaId').value = '';
+    ['agendaCliente','agendaProcedimento','agendaObs'].forEach(f => document.getElementById(f).value = '');
+    document.getElementById('agendaDataHora').value = '';
+    document.getElementById('modalAgendaTitle').textContent = 'Novo Agendamento';
+    document.getElementById('agendaError').classList.add('hidden');
+  }
+}
+
+function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
+
+async function saveEntrada() {
+  const id        = document.getElementById('entradaId').value;
+  const data      = document.getElementById('entradaData').value;
+  const cliente   = document.getElementById('entradaCliente').value.trim();
+  const proc      = document.getElementById('entradaProcedimento').value.trim();
+  const pagamento = document.getElementById('entradaPagamento').value;
+  const valorStr  = document.getElementById('entradaValor').value;
+  const obs       = document.getElementById('entradaObs').value.trim();
+  const errEl     = document.getElementById('entradaError');
+
+  if (!data || !cliente || !proc || !pagamento || !valorStr) { showError(errEl, 'Preencha todos os campos obrigatórios.'); return; }
+  const valor = parseMoney(valorStr);
+  if (!valor || valor <= 0) { showError(errEl, 'Valor inválido.'); return; }
+
+  showLoader();
+  try {
+    if (id) {
+      await dbUpdateEntrada(id, { data, cliente, procedimento: proc, pagamento, valor, obs });
+      const idx = allEntradas.findIndex(e => String(e.id) === String(id));
+      if (idx >= 0) allEntradas[idx] = { id: parseInt(id), data, cliente, procedimento: proc, pagamento, valor, obs };
+      showToast('Entrada atualizada!', 'success');
+    } else {
+      const rec = await dbInsertEntrada({ data, cliente, procedimento: proc, pagamento, valor, obs });
+      allEntradas.unshift(rec);
+      addNotification(`Nova entrada: ${cliente} – ${formatMoney(valor)}`);
+      showToast('Entrada adicionada!', 'success');
+    }
+    closeModal('modalEntrada');
+    renderEntradas();
+    if (currentPage === 'dashboard') updateDashboard();
+  } catch(err) {
+    showError(errEl, 'Erro ao salvar. Tente novamente.');
+    console.error(err);
+  }
+  hideLoader();
+}
+
+function editEntrada(id) {
+  const e = allEntradas.find(e => String(e.id) === String(id));
+  if (!e) return;
+  document.getElementById('entradaId').value           = e.id;
+  document.getElementById('entradaData').value         = e.data;
+  document.getElementById('entradaCliente').value      = e.cliente;
+  document.getElementById('entradaProcedimento').value = e.procedimento;
+  document.getElementById('entradaPagamento').value    = e.pagamento;
+  document.getElementById('entradaValor').value        = formatMoneyInput(e.valor);
+  document.getElementById('entradaObs').value          = e.obs || '';
+  document.getElementById('modalEntradaTitle').textContent = 'Editar Entrada';
+  document.getElementById('modalEntrada').classList.remove('hidden');
+}
+
+function clearFiltersEntrada() {
+  ['searchEntrada','filterEntradaFrom','filterEntradaTo'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('filterEntradaProc').value = '';
+  renderEntradas();
+}
+
+// ─── RECIBO ───────────────────────────────────────────────────
+function abrirRecibo(id) {
+  const e = allEntradas.find(e => String(e.id) === String(id));
+  if (!e) return;
+  reciboData = e;
+  document.getElementById('reciboInfo').innerHTML = `
+    <strong>Cliente:</strong> ${e.cliente}<br>
+    <strong>Procedimento:</strong> ${e.procedimento}<br>
+    <strong>Data:</strong> ${fmtDate(e.data)}<br>
+    <strong>Valor:</strong> ${formatMoney(e.valor)}<br>
+    <strong>Pagamento:</strong> ${e.pagamento}
+    ${e.obs ? `<br><strong>Obs:</strong> ${e.obs}` : ''}
+  `;
+  document.getElementById('modalRecibo').classList.remove('hidden');
+}
+
+function imprimirRecibo() {
+  if (!reciboData) return;
+  const e = reciboData;
+  const clinic = currentUser?.clinic || currentUser?.email || 'Clínica';
+  const html = `<!DOCTYPE html><html><head><meta charset="UTF-8">
+<style>
+  body { font-family: Georgia, serif; padding: 40px; max-width: 500px; margin: 0 auto; }
+  .logo { text-align: center; font-size: 1.5rem; color: #C9A84C; margin-bottom: .25rem; }
+  .clinic { text-align: center; font-size: 1.1rem; font-weight: bold; }
+  hr { border: none; border-top: 1px solid #ccc; margin: 20px 0; }
+  .recibo-title { text-align: center; font-size: 1.3rem; text-transform: uppercase; letter-spacing: .1em; margin-bottom: 24px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 8px 0; }
+  td:first-child { color: #666; }
+  td:last-child { font-weight: bold; text-align: right; }
+  .valor-total { font-size: 1.5rem; color: #1D6B3A; margin: 20px 0; text-align: center; }
+  .footer { text-align: center; font-size: .8rem; color: #999; margin-top: 30px; }
+  @media print { body { padding: 20px; } }
+</style></head><body>
+<div class="logo">✦</div>
+<div class="clinic">${clinic}</div>
+<hr>
+<div class="recibo-title">Recibo de Pagamento</div>
+<table>
+  <tr><td>Cliente</td><td>${e.cliente}</td></tr>
+  <tr><td>Procedimento</td><td>${e.procedimento}</td></tr>
+  <tr><td>Data</td><td>${fmtDate(e.data)}</td></tr>
+  <tr><td>Forma de Pagamento</td><td>${e.pagamento}</td></tr>
+  ${e.obs ? `<tr><td>Observações</td><td>${e.obs}</td></tr>` : ''}
+</table>
+<div class="valor-total">${formatMoney(e.valor)}</div>
+<hr>
+<div class="footer">Emitido em ${new Date().toLocaleString('pt-BR')} · ClinicFinance</div>
+</body></html>`;
+  const win = window.open('', '_blank');
+  win.document.write(html);
+  win.document.close();
+  setTimeout(() => win.print(), 400);
+  closeModal('modalRecibo');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  SAÍDAS
+// ═══════════════════════════════════════════════════════════════
+function renderSaidas() {
+  let data = [...allSaidas];
+
+  const search = document.getElementById('searchSaida')?.value.toLowerCase() || '';
+  const from   = document.getElementById('filterSaidaFrom')?.value || '';
+  const to     = document.getElementById('filterSaidaTo')?.value   || '';
+  const cat    = document.getElementById('filterSaidaCat')?.value  || '';
+
+  if (search) data = data.filter(s => s.descricao.toLowerCase().includes(search));
+  if (from)   data = data.filter(s => s.data >= from);
+  if (to)     data = data.filter(s => s.data <= to);
+  if (cat)    data = data.filter(s => s.categoria === cat);
+
+  if (sortState.table === 'saidas') {
+    data.sort((a, b) => {
+      const va = a[sortState.key]; const vb = b[sortState.key];
+      return (va < vb ? -1 : va > vb ? 1 : 0) * (sortState.asc ? 1 : -1);
+    });
+  } else {
+    data.sort((a,b) => b.data.localeCompare(a.data));
+  }
+
+  const cards  = document.getElementById('saidasCards');
+  const tbody  = document.getElementById('saidasBody');
+  const empty  = document.getElementById('saidasEmpty');
+  const footer = document.getElementById('saidasFooter');
+
+  if (!data.length) {
+    if (cards)  cards.innerHTML = '<p style="color:var(--text-muted);text-align:center;padding:1.5rem">Nenhuma saída encontrada.</p>';
+    if (tbody)  tbody.innerHTML = '';
+    if (empty)  empty.classList.remove('hidden');
+    if (footer) footer.textContent = '';
+    return;
+  }
+  if (empty) empty.classList.add('hidden');
+
+  if (cards) cards.innerHTML = data.map(s => `
+    <div class="record-card saida">
+      <div class="record-card-title">${s.descricao}</div>
+      <div class="record-card-value valor-neg">-${formatMoney(s.valor)}</div>
+      <div class="record-card-sub">${fmtDate(s.data)} · ${s.categoria} · ${s.pagamento}</div>
+      ${s.obs ? `<div class="record-card-sub">${s.obs}</div>` : ''}
+      <div class="record-card-actions">
+        <button class="btn-ghost btn-sm" onclick="editSaida(${s.id})">✎ Editar</button>
+        <button class="btn-ghost btn-sm" style="color:var(--saida-fg)" onclick="confirmDelete('saida',${s.id})">🗑 Excluir</button>
+      </div>
+    </div>`).join('');
+
+  if (tbody) tbody.innerHTML = data.map(s => `
+    <tr>
+      <td>${fmtDate(s.data)}</td>
+      <td><strong>${s.descricao}</strong>${s.obs ? `<br><small style="color:var(--text-muted)">${s.obs}</small>` : ''}</td>
+      <td><span class="badge" style="background:var(--surface-2);color:var(--text-muted)">${s.categoria}</span></td>
+      <td>${s.pagamento}</td>
+      <td class="valor-neg">-${formatMoney(s.valor)}</td>
+      <td>
+        <div class="action-btns">
+          <button class="btn-icon" title="Editar" onclick="editSaida(${s.id})">✎</button>
+          <button class="btn-icon" title="Excluir" onclick="confirmDelete('saida',${s.id})">🗑</button>
+        </div>
+      </td>
+    </tr>`).join('');
+
+  const total = sum(data, 'valor');
+  if (footer) footer.innerHTML = `<span>${data.length} registro(s)</span><span><strong>Total: ${formatMoney(total)}</strong></span>`;
+}
+
+async function saveSaida() {
+  const id        = document.getElementById('saidaId').value;
+  const data      = document.getElementById('saidaData').value;
+  const descricao = document.getElementById('saidaDescricao').value.trim();
+  const categoria = document.getElementById('saidaCategoria').value;
+  const pagamento = document.getElementById('saidaPagamento').value;
+  const valorStr  = document.getElementById('saidaValor').value;
+  const obs       = document.getElementById('saidaObs').value.trim();
+  const errEl     = document.getElementById('saidaError');
+
+  if (!data || !descricao || !categoria || !pagamento || !valorStr) { showError(errEl, 'Preencha todos os campos obrigatórios.'); return; }
+  const valor = parseMoney(valorStr);
+  if (!valor || valor <= 0) { showError(errEl, 'Valor inválido.'); return; }
+
+  showLoader();
+  try {
+    if (id) {
+      await dbUpdateSaida(id, { data, descricao, categoria, pagamento, valor, obs });
+      const idx = allSaidas.findIndex(s => String(s.id) === String(id));
+      if (idx >= 0) allSaidas[idx] = { id: parseInt(id), data, descricao, categoria, pagamento, valor, obs };
+      showToast('Saída atualizada!', 'success');
+    } else {
+      const rec = await dbInsertSaida({ data, descricao, categoria, pagamento, valor, obs });
+      allSaidas.unshift(rec);
+      addNotification(`Nova saída: ${descricao} – ${formatMoney(valor)}`);
+      showToast('Saída adicionada!', 'success');
+    }
+    closeModal('modalSaida');
+    renderSaidas();
+    if (currentPage === 'dashboard') updateDashboard();
+  } catch(err) {
+    showError(errEl, 'Erro ao salvar. Tente novamente.');
+    console.error(err);
+  }
+  hideLoader();
+}
+
+function editSaida(id) {
+  const s = allSaidas.find(s => String(s.id) === String(id));
+  if (!s) return;
+  document.getElementById('saidaId').value        = s.id;
+  document.getElementById('saidaData').value      = s.data;
+  document.getElementById('saidaDescricao').value = s.descricao;
+  document.getElementById('saidaCategoria').value = s.categoria;
+  document.getElementById('saidaPagamento').value = s.pagamento;
+  document.getElementById('saidaValor').value     = formatMoneyInput(s.valor);
+  document.getElementById('saidaObs').value       = s.obs || '';
+  document.getElementById('modalSaidaTitle').textContent = 'Editar Saída';
+  document.getElementById('modalSaida').classList.remove('hidden');
+}
+
+function clearFiltersSaida() {
+  ['searchSaida','filterSaidaFrom','filterSaidaTo'].forEach(id => document.getElementById(id).value = '');
+  document.getElementById('filterSaidaCat').value = '';
+  renderSaidas();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  AGENDA
+// ═══════════════════════════════════════════════════════════════
+function renderAgenda() {
+  // Filtra: mostra futuros e hoje
+  const now = new Date().toISOString();
+  const upcoming = allAgenda.filter(a => a.data_hora >= now.slice(0,10));
+  const past     = allAgenda.filter(a => a.data_hora < now.slice(0,10));
+  const data     = [...upcoming, ...past];
+
+  const cards   = document.getElementById('agendaCards');
+  const tbody   = document.getElementById('agendaBody');
+  const empty   = document.getElementById('agendaEmpty');
+
+  if (!data.length) {
+    if (cards) cards.innerHTML = '<p style="color:var(--text-muted);text-align:center;padding:2rem">Nenhum agendamento.</p>';
+    if (tbody) tbody.innerHTML = '';
+    if (empty) empty.classList.remove('hidden');
+    return;
+  }
+  if (empty) empty.classList.add('hidden');
+
+  if (cards) cards.innerHTML = data.map(a => `
+    <div class="record-card agenda-card">
+      <div class="record-card-title">${a.cliente}</div>
+      <div class="record-card-value" style="color:var(--gold);font-size:.95rem">${fmtDateTime(a.data_hora)}</div>
+      <div class="record-card-sub">${a.procedimento}${a.obs ? ' · ' + a.obs : ''}</div>
+      <div class="record-card-actions">
+        <button class="btn-ghost btn-sm" onclick="editAgenda(${a.id})">✎ Editar</button>
+        <button class="btn-ghost btn-sm" style="color:var(--saida-fg)" onclick="confirmDelete('agenda',${a.id})">🗑 Excluir</button>
+      </div>
+    </div>`).join('');
+
+  if (tbody) tbody.innerHTML = data.map(a => `
+    <tr>
+      <td>${fmtDateTime(a.data_hora)}</td>
+      <td><strong>${a.cliente}</strong></td>
+      <td>${a.procedimento}</td>
+      <td>${a.obs || '—'}</td>
+      <td>
+        <div class="action-btns">
+          <button class="btn-icon" onclick="editAgenda(${a.id})">✎</button>
+          <button class="btn-icon" onclick="confirmDelete('agenda',${a.id})">🗑</button>
+        </div>
+      </td>
+    </tr>`).join('');
+}
+
+async function saveAgenda() {
+  const id         = document.getElementById('agendaId').value;
+  const data_hora  = document.getElementById('agendaDataHora').value;
+  const cliente    = document.getElementById('agendaCliente').value.trim();
+  const procedimento = document.getElementById('agendaProcedimento').value.trim();
+  const obs        = document.getElementById('agendaObs').value.trim();
+  const errEl      = document.getElementById('agendaError');
+
+  if (!data_hora || !cliente || !procedimento) { showError(errEl, 'Preencha todos os campos obrigatórios.'); return; }
+
+  showLoader();
+  try {
+    if (id) {
+      await dbUpdateAgenda(id, { data_hora, cliente, procedimento, obs });
+      const idx = allAgenda.findIndex(a => String(a.id) === String(id));
+      if (idx >= 0) allAgenda[idx] = { id: parseInt(id), data_hora, cliente, procedimento, obs };
+      showToast('Agendamento atualizado!', 'success');
+    } else {
+      const rec = await dbInsertAgenda({ data_hora, cliente, procedimento, obs });
+      allAgenda.push(rec);
+      allAgenda.sort((a,b) => a.data_hora.localeCompare(b.data_hora));
+      addNotification(`Novo agendamento: ${cliente} – ${fmtDateTime(data_hora)}`);
+      showToast('Agendamento criado!', 'success');
+    }
+    closeModal('modalAgenda');
+    renderAgenda();
+  } catch(err) {
+    showError(errEl, 'Erro ao salvar. Tente novamente.');
+    console.error(err);
+  }
+  hideLoader();
+}
+
+function editAgenda(id) {
+  const a = allAgenda.find(a => String(a.id) === String(id));
+  if (!a) return;
+  document.getElementById('agendaId').value            = a.id;
+  document.getElementById('agendaDataHora').value      = a.data_hora.slice(0,16);
+  document.getElementById('agendaCliente').value       = a.cliente;
+  document.getElementById('agendaProcedimento').value  = a.procedimento;
+  document.getElementById('agendaObs').value           = a.obs || '';
+  document.getElementById('modalAgendaTitle').textContent = 'Editar Agendamento';
+  document.getElementById('modalAgenda').classList.remove('hidden');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  DELETE
+// ═══════════════════════════════════════════════════════════════
+function confirmDelete(type, id) {
+  document.getElementById('confirmMsg').textContent = 'Tem certeza? Esta ação não pode ser desfeita.';
+  const btn = document.getElementById('confirmBtn');
+  btn.onclick = async () => {
+    closeModal('modalConfirm');
+    showLoader();
+    try {
+      if (type === 'entrada') {
+        await dbDeleteEntrada(id);
+        allEntradas = allEntradas.filter(e => String(e.id) !== String(id));
+        showToast('Entrada excluída.', 'error');
+        renderEntradas();
+      } else if (type === 'saida') {
+        await dbDeleteSaida(id);
+        allSaidas = allSaidas.filter(s => String(s.id) !== String(id));
+        showToast('Saída excluída.', 'error');
+        renderSaidas();
+      } else if (type === 'agenda') {
+        await dbDeleteAgenda(id);
+        allAgenda = allAgenda.filter(a => String(a.id) !== String(id));
+        showToast('Agendamento excluído.', 'error');
+        renderAgenda();
+      }
+      if (currentPage === 'dashboard') updateDashboard();
+    } catch(err) {
+      showToast('Erro ao excluir.', 'error');
+      console.error(err);
+    }
+    hideLoader();
+  };
+  document.getElementById('modalConfirm').classList.remove('hidden');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  RELATÓRIOS
+// ═══════════════════════════════════════════════════════════════
+function initReportDates() {
+  applyReportPreset();
+}
+
+function applyReportPreset() {
+  const type = document.getElementById('reportType').value;
+  const now  = new Date();
+  const y    = now.getFullYear();
+  const m    = String(now.getMonth() + 1).padStart(2,'0');
+
+  let from, to;
+  if (type === 'diario') {
+    from = to = todayStr();
+  } else if (type === 'semanal') {
+    const d = new Date(now);
+    d.setDate(d.getDate() - d.getDay());
+    from = d.toISOString().slice(0,10);
+    to   = todayStr();
+  } else if (type === 'mensal') {
+    from = `${y}-${m}-01`;
+    to   = todayStr();
+  } else if (type === 'anual') {
+    from = `${y}-01-01`;
+    to   = todayStr();
+  } else {
+    return; // custom – deixa o usuário preencher
+  }
+  document.getElementById('reportFrom').value = from;
+  document.getElementById('reportTo').value   = to;
+}
+
+function generateReport() {
+  const from = document.getElementById('reportFrom').value;
+  const to   = document.getElementById('reportTo').value;
+  if (!from || !to || from > to) { showToast('Período inválido.', 'error'); return; }
+
+  const entradas = allEntradas.filter(e => e.data >= from && e.data <= to).sort((a,b) => a.data.localeCompare(b.data));
+  const saidas   = allSaidas.filter(s => s.data >= from && s.data <= to).sort((a,b) => a.data.localeCompare(b.data));
+  const totalE   = sum(entradas,'valor');
+  const totalS   = sum(saidas,'valor');
+  const lucro    = totalE - totalS;
+
+  document.getElementById('rptEntradas').textContent = formatMoney(totalE);
+  document.getElementById('rptSaidas').textContent   = formatMoney(totalS);
+  document.getElementById('rptLucro').textContent    = formatMoney(lucro);
+  document.getElementById('rptLucro').style.color = lucro >= 0 ? 'var(--gold-dark)' : 'var(--saida-fg)';
+
+  document.getElementById('rptEntradasBody').innerHTML = entradas.map(e => `
+    <tr><td>${fmtDate(e.data)}</td><td>${e.cliente}</td><td>${e.procedimento}</td><td>${e.pagamento}</td><td class="valor-pos">${formatMoney(e.valor)}</td></tr>
+  `).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">Sem registros</td></tr>';
+
+  document.getElementById('rptSaidasBody').innerHTML = saidas.map(s => `
+    <tr><td>${fmtDate(s.data)}</td><td>${s.descricao}</td><td>${s.categoria}</td><td>${s.pagamento}</td><td class="valor-neg">${formatMoney(s.valor)}</td></tr>
+  `).join('') || '<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">Sem registros</td></tr>';
+
+  document.getElementById('reportResult').classList.remove('hidden');
+  document.getElementById('reportResult').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function exportExcel() {
+  const from = document.getElementById('reportFrom').value;
+  const to   = document.getElementById('reportTo').value;
+  const entradas = allEntradas.filter(e => e.data >= from && e.data <= to);
+  const saidas   = allSaidas.filter(s => s.data >= from && s.data <= to);
+
+  const rows = [
+    ['RELATÓRIO FINANCEIRO - ClinicFinance'],[''],
+    ['PERÍODO:', `${fmtDate(from)} a ${fmtDate(to)}`],[''],
+    ['ENTRADAS'],['Data','Cliente','Procedimento','Pagamento','Valor'],
+    ...entradas.map(e => [e.data, e.cliente, e.procedimento, e.pagamento, e.valor]),
+    [''],['','','','TOTAL ENTRADAS', sum(entradas,'valor')],[''],
+    ['SAÍDAS'],['Data','Descrição','Categoria','Pagamento','Valor'],
+    ...saidas.map(s => [s.data, s.descricao, s.categoria, s.pagamento, s.valor]),
+    [''],['','','','TOTAL SAÍDAS', sum(saidas,'valor')],
+    [''],['','','','LUCRO LÍQUIDO', sum(entradas,'valor') - sum(saidas,'valor')],
+  ];
+
+  const csv  = rows.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n');
+  const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+  downloadBlob(blob, `relatorio_${from}_${to}.csv`);
+  showToast('CSV exportado!', 'gold');
+}
+
+function exportPDF() {
+  const from    = document.getElementById('reportFrom').value;
+  const to      = document.getElementById('reportTo').value;
+  const entradas = allEntradas.filter(e => e.data >= from && e.data <= to);
+  const saidas   = allSaidas.filter(s => s.data >= from && s.data <= to);
+  const totalE   = sum(entradas,'valor');
+  const totalS   = sum(saidas,'valor');
+  const lucro    = totalE - totalS;
+  const clinic   = currentUser?.clinic || currentUser?.email;
+
+  const html = `<!DOCTYPE html><html><head><meta charset="UTF-8">
+<style>
+  body{font-family:Georgia,serif;padding:30px;color:#1A1916;font-size:13px}
+  h1{font-size:24px;color:#C9A84C;margin:0}
+  .sub{color:#7A776E;font-size:11px;margin-bottom:20px}
+  .kpis{display:flex;gap:12px;margin-bottom:20px}
+  .kpi{border:1px solid #E8E5DE;border-radius:8px;padding:10px 14px;flex:1}
+  .kl{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:#7A776E;margin-bottom:3px}
+  .kv{font-size:20px;font-weight:700}
+  .green{color:#1D6B3A}.red{color:#8B1A1A}.gold{color:#A6852D}
+  table{width:100%;border-collapse:collapse;margin-bottom:20px;font-size:11px}
+  th{background:#F5F4F1;padding:6px 8px;text-align:left;font-size:10px;text-transform:uppercase;letter-spacing:.05em}
+  td{padding:6px 8px;border-top:1px solid #E8E5DE}
+  h2{font-size:14px;margin:16px 0 8px}
+  .footer{text-align:center;color:#7A776E;font-size:10px;margin-top:20px}
+  @media print{body{padding:15px}}
+</style></head><body>
+<h1>✦ ClinicFinance</h1>
+<div class="sub">${clinic} · ${fmtDate(from)} a ${fmtDate(to)}</div>
+<div class="kpis">
+  <div class="kpi"><div class="kl">Entradas</div><div class="kv green">${formatMoney(totalE)}</div></div>
+  <div class="kpi"><div class="kl">Saídas</div><div class="kv red">${formatMoney(totalS)}</div></div>
+  <div class="kpi"><div class="kl">Lucro</div><div class="kv ${lucro>=0?'gold':'red'}">${formatMoney(lucro)}</div></div>
+</div>
+<h2>Entradas</h2>
+<table><thead><tr><th>Data</th><th>Cliente</th><th>Procedimento</th><th>Pagamento</th><th>Valor</th></tr></thead>
+<tbody>${entradas.map(e=>`<tr><td>${fmtDate(e.data)}</td><td>${e.cliente}</td><td>${e.procedimento}</td><td>${e.pagamento}</td><td class="green">${formatMoney(e.valor)}</td></tr>`).join('')}
+<tr><td colspan="4"><strong>Total</strong></td><td class="green"><strong>${formatMoney(totalE)}</strong></td></tr></tbody></table>
+<h2>Saídas</h2>
+<table><thead><tr><th>Data</th><th>Descrição</th><th>Categoria</th><th>Pagamento</th><th>Valor</th></tr></thead>
+<tbody>${saidas.map(s=>`<tr><td>${fmtDate(s.data)}</td><td>${s.descricao}</td><td>${s.categoria}</td><td>${s.pagamento}</td><td class="red">${formatMoney(s.valor)}</td></tr>`).join('')}
+<tr><td colspan="4"><strong>Total</strong></td><td class="red"><strong>${formatMoney(totalS)}</strong></td></tr></tbody></table>
+<div class="footer">Gerado por ClinicFinance em ${new Date().toLocaleString('pt-BR')}</div>
+</body></html>`;
+
+  const win = window.open('', '_blank');
+  win.document.write(html);
+  win.document.close();
+  setTimeout(() => win.print(), 500);
+  showToast('PDF gerado!', 'gold');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  SORT
+// ═══════════════════════════════════════════════════════════════
+function sortTable(table, key) {
+  if (sortState.table === table && sortState.key === key) sortState.asc = !sortState.asc;
+  else sortState = { table, key, asc: true };
+  if (table === 'entradas') renderEntradas();
+  else renderSaidas();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  NOTIFICATIONS
+// ═══════════════════════════════════════════════════════════════
+function addNotification(msg) {
+  notifications.unshift({ msg, time: new Date().toLocaleTimeString('pt-BR') });
+  if (notifications.length > 20) notifications.pop();
+  updateNotifBadge();
+}
+function updateNotifBadge() {
+  const badge = document.getElementById('notifBadge');
+  if (badge) badge.textContent = notifications.length;
+}
+function toggleNotifications() {
+  const panel = document.getElementById('notifPanel');
+  panel.classList.toggle('hidden');
+  if (!panel.classList.contains('hidden')) {
+    document.getElementById('notifList').innerHTML = notifications.length
+      ? notifications.map(n => `<div class="notif-item">${n.msg}<span class="notif-time">${n.time}</span></div>`).join('')
+      : '<div class="notif-item" style="color:var(--text-muted)">Nenhuma notificação.</div>';
+  }
+}
+function clearNotifications() {
+  notifications = [];
+  updateNotifBadge();
+  document.getElementById('notifList').innerHTML = '<div class="notif-item" style="color:var(--text-muted)">Nenhuma notificação.</div>';
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  DARK MODE
+// ═══════════════════════════════════════════════════════════════
+function toggleDarkMode() {
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
+  localStorage.setItem('cf_theme', isDark ? 'light' : 'dark');
+  if (currentPage === 'dashboard') setTimeout(updateDashboard, 60);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  PWA
+// ═══════════════════════════════════════════════════════════════
+async function installPWA() {
+  if (!deferredPWA) return;
+  deferredPWA.prompt();
+  const { outcome } = await deferredPWA.userChoice;
+  if (outcome === 'accepted') showToast('App instalado!', 'gold');
+  deferredPWA = null;
+  document.getElementById('pwaInstallBanner').classList.add('hidden');
+}
+function dismissPWA() {
+  localStorage.setItem('cf_pwa_dismissed', '1');
+  document.getElementById('pwaInstallBanner').classList.add('hidden');
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  HELPERS
+// ═══════════════════════════════════════════════════════════════
+function sum(arr, key) { return arr.reduce((acc, x) => acc + (Number(x[key]) || 0), 0); }
+
+function formatMoney(v) {
+  return 'R$ ' + Number(v).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function formatMoneyInput(v) {
+  return Number(v).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+function parseMoney(s) {
+  return parseFloat(String(s).replace(/\./g,'').replace(',','.')) || 0;
+}
+function maskMoney(el) {
+  let v = el.value.replace(/\D/g,'');
+  if (!v) { el.value = ''; return; }
+  v = (parseInt(v) / 100).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  el.value = v;
+}
+function fmtDate(d) {
+  if (!d) return '';
+  const [y,m,day] = d.slice(0,10).split('-');
+  return `${day}/${m}/${y}`;
+}
+function fmtDateTime(dt) {
+  if (!dt) return '';
+  const d = new Date(dt);
+  return d.toLocaleString('pt-BR', { day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit' });
+}
+function todayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+// Restaurar tema na carga inicial (antes do DOMContentLoaded)
+(function() {
+  const t = localStorage.getItem('cf_theme');
+  if (t) document.documentElement.setAttribute('data-theme', t);
+})();
+
