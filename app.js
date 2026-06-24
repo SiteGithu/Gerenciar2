@@ -1,16 +1,5 @@
-
-/* ============================================================
-   ClinicFinance – app.js v2.0
-   Backend: Supabase (Auth + PostgreSQL com RLS)
-   localStorage: apenas tema claro/escuro
-   ============================================================ */
-
-/* ══════════════════════════════════════════════════════════════
-   CONFIGURAÇÃO SUPABASE
-   Preencha com seus dados do projeto em https://supabase.com
-   ══════════════════════════════════════════════════════════════ */
 const SUPABASE_URL = 'https://aqfdldzszoplimzhkmwc.supabase.co';
-const SUPABASE_KEY = 'SUA_PUBLISHABLE_KEY_AQUI'; // Substitua pela sua anon/public key
+const SUPABASE_KEY = 'sb_publishable_Ga8AAV2CxPz9OB8ug_vYyA_g_Fhc_7w'; // Substitua pela sua anon/public key
 
 // Inicializa cliente Supabase
 const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
