@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="pt-BR" data-theme="light">
 <head>
@@ -14,22 +13,87 @@
   <link rel="apple-touch-icon" href="icon-192.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600;700&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <link rel="stylesheet" href="style.css">
+
+  <!--
+    ╔══════════════════════════════════════════════════════╗
+    ║  CARREGAMENTO SEGURO COM FALLBACK DUPLO DE CDN       ║
+    ║  Chart.js: jsdelivr → unpkg                          ║
+    ║  Supabase: jsdelivr → unpkg                          ║
+    ╚══════════════════════════════════════════════════════╝
+  -->
+
+  <!-- Chart.js com fallback -->
+  <script>
+    window.__chartJsLoaded = false;
+    window.__supabaseLoaded = false;
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
+          onload="window.__chartJsLoaded=true"
+          onerror="loadChartFallback()"></script>
+  <script>
+    function loadChartFallback() {
+      console.warn('[ClinicFinance] jsdelivr Chart.js falhou – tentando unpkg…');
+      var s = document.createElement('script');
+      s.src = 'https://unpkg.com/chart.js@4.4.0/dist/chart.umd.min.js';
+      s.onload = function(){ window.__chartJsLoaded = true; console.log('[ClinicFinance] Chart.js carregado via unpkg'); };
+      s.onerror = function(){ console.error('[ClinicFinance] Chart.js indisponível em ambos os CDNs'); };
+      document.head.appendChild(s);
+    }
+  </script>
+
+  <!-- Supabase com fallback -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"
+          onload="window.__supabaseLoaded=true; console.log('[ClinicFinance] Supabase carregado via jsdelivr')"
+          onerror="loadSupabaseFallback()"></script>
+  <script>
+    function loadSupabaseFallback() {
+      console.warn('[ClinicFinance] jsdelivr Supabase falhou – tentando unpkg…');
+      var s = document.createElement('script');
+      s.src = 'https://unpkg.com/@supabase/supabase-js@2';
+      s.onload = function(){
+        window.__supabaseLoaded = true;
+        console.log('[ClinicFinance] Supabase carregado via unpkg');
+      };
+      s.onerror = function(){
+        window.__supabaseLoaded = false;
+        console.error('[ClinicFinance] Supabase indisponível em ambos os CDNs');
+        document.getElementById('fatalError').classList.remove('hidden');
+      };
+      document.head.appendChild(s);
+    }
+  </script>
 </head>
 <body>
 
-<!-- ==================== LOADING SPLASH ==================== -->
+<!-- ══════════════════════════════════════════════════════
+     ERRO FATAL (CDN offline)
+     ══════════════════════════════════════════════════════ -->
+<div id="fatalError" class="fatal-error hidden">
+  <div class="fatal-box">
+    <div class="fatal-icon">⚠️</div>
+    <h2>Sem conexão com a internet</h2>
+    <p>O sistema não conseguiu carregar os recursos necessários.<br>Verifique sua conexão e recarregue a página.</p>
+    <button onclick="location.reload()">🔄 Tentar novamente</button>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════
+     SPLASH (carregando)
+     ══════════════════════════════════════════════════════ -->
 <div id="splashScreen" class="splash-screen">
   <div class="splash-logo">
     <div class="logo-icon">✦</div>
     <h1>ClinicFinance</h1>
+    <p class="logo-sub">Gestão Financeira para Clínicas Estéticas</p>
   </div>
   <div class="splash-spinner"></div>
+  <div class="splash-msg" id="splashMsg">Conectando ao banco de dados…</div>
 </div>
 
-<!-- ==================== LOGIN SCREEN ==================== -->
+<!-- ══════════════════════════════════════════════════════
+     LOGIN / CADASTRO / RECUPERAÇÃO
+     ══════════════════════════════════════════════════════ -->
 <div id="loginScreen" class="auth-screen hidden">
   <div class="auth-card">
     <div class="auth-logo">
@@ -37,18 +101,25 @@
       <h1 class="logo-text">ClinicFinance</h1>
       <p class="logo-sub">Gestão Financeira para Clínicas Estéticas</p>
     </div>
+
+    <!-- LOGIN -->
     <div id="loginForm">
       <h2 class="auth-title">Bem-vinda de volta</h2>
       <div class="form-group">
         <label>E-mail</label>
-        <input type="email" id="loginEmail" placeholder="seu@email.com" autocomplete="email" inputmode="email" />
+        <input type="email" id="loginEmail" placeholder="seu@email.com"
+               autocomplete="email" inputmode="email" />
       </div>
       <div class="form-group">
         <label>Senha</label>
-        <input type="password" id="loginPassword" placeholder="••••••••" autocomplete="current-password" />
+        <input type="password" id="loginPassword" placeholder="••••••••"
+               autocomplete="current-password" />
       </div>
       <div id="loginError" class="auth-error hidden"></div>
-      <button class="btn-gold btn-full" onclick="handleLogin()">Entrar</button>
+      <button class="btn-gold btn-full" onclick="handleLogin()">
+        <span id="loginBtnText">Entrar</span>
+        <span id="loginBtnLoading" class="btn-spinner hidden"></span>
+      </button>
       <div class="auth-links">
         <a href="#" onclick="showForm('registerForm')">Criar conta</a>
         <span>·</span>
@@ -56,36 +127,50 @@
       </div>
     </div>
 
+    <!-- CADASTRO -->
     <div id="registerForm" class="hidden">
       <h2 class="auth-title">Criar conta</h2>
       <div class="form-group">
         <label>Nome da Clínica</label>
-        <input type="text" id="regClinic" placeholder="Nome da clínica" autocomplete="organization" />
+        <input type="text" id="regClinic" placeholder="Nome da sua clínica"
+               autocomplete="organization" />
       </div>
       <div class="form-group">
         <label>E-mail</label>
-        <input type="email" id="regEmail" placeholder="seu@email.com" autocomplete="email" inputmode="email" />
+        <input type="email" id="regEmail" placeholder="seu@email.com"
+               autocomplete="email" inputmode="email" />
       </div>
       <div class="form-group">
-        <label>Senha</label>
-        <input type="password" id="regPassword" placeholder="••••••••" autocomplete="new-password" />
+        <label>Senha (mínimo 6 caracteres)</label>
+        <input type="password" id="regPassword" placeholder="••••••••"
+               autocomplete="new-password" />
       </div>
       <div id="registerError" class="auth-error hidden"></div>
-      <button class="btn-gold btn-full" onclick="handleRegister()">Criar conta</button>
+      <button class="btn-gold btn-full" onclick="handleRegister()">
+        <span id="regBtnText">Criar conta</span>
+        <span id="regBtnLoading" class="btn-spinner hidden"></span>
+      </button>
       <div class="auth-links">
         <a href="#" onclick="showForm('loginForm')">Já tenho conta</a>
       </div>
     </div>
 
+    <!-- RECUPERAÇÃO DE SENHA -->
     <div id="resetForm" class="hidden">
       <h2 class="auth-title">Recuperar senha</h2>
-      <p style="color:var(--text-muted);margin-bottom:1.5rem;font-size:.9rem;">Digite seu e-mail para receber o link de recuperação.</p>
+      <p style="color:var(--text-muted);margin-bottom:1.5rem;font-size:.9rem">
+        Digite seu e-mail para receber o link de recuperação de senha.
+      </p>
       <div class="form-group">
         <label>E-mail</label>
-        <input type="email" id="resetEmail" placeholder="seu@email.com" inputmode="email" />
+        <input type="email" id="resetEmail" placeholder="seu@email.com"
+               inputmode="email" />
       </div>
       <div id="resetMsg" class="auth-error hidden"></div>
-      <button class="btn-gold btn-full" onclick="handleReset()">Enviar link</button>
+      <button class="btn-gold btn-full" onclick="handleReset()">
+        <span id="resetBtnText">Enviar link</span>
+        <span id="resetBtnLoading" class="btn-spinner hidden"></span>
+      </button>
       <div class="auth-links">
         <a href="#" onclick="showForm('loginForm')">Voltar ao login</a>
       </div>
@@ -93,13 +178,15 @@
   </div>
 </div>
 
-<!-- ==================== MAIN APP ==================== -->
+<!-- ══════════════════════════════════════════════════════
+     APLICATIVO PRINCIPAL
+     ══════════════════════════════════════════════════════ -->
 <div id="app" class="app hidden">
 
-  <!-- SIDEBAR OVERLAY (mobile) -->
+  <!-- Overlay sidebar mobile -->
   <div class="sidebar-overlay" id="sidebarOverlay" onclick="closeSidebar()"></div>
 
-  <!-- SIDEBAR -->
+  <!-- ── SIDEBAR ── -->
   <aside class="sidebar" id="sidebar">
     <div class="sidebar-header">
       <div class="sidebar-logo">
@@ -132,8 +219,10 @@
     </div>
   </aside>
 
-  <!-- MAIN CONTENT -->
+  <!-- ── CONTEÚDO PRINCIPAL ── -->
   <main class="main-content" id="mainContent">
+
+    <!-- TOPBAR -->
     <header class="topbar">
       <button class="btn-icon hamburger" onclick="openSidebar()" aria-label="Menu">☰</button>
       <div class="topbar-title" id="pageTitle">Dashboard</div>
@@ -144,28 +233,33 @@
       </div>
     </header>
 
-    <!-- NOTIFICATION PANEL -->
+    <!-- Painel de notificações -->
     <div class="notif-panel hidden" id="notifPanel">
-      <div class="notif-header">Notificações <button onclick="clearNotifications()">Limpar</button></div>
+      <div class="notif-header">
+        Notificações
+        <button onclick="clearNotifications()">Limpar</button>
+      </div>
       <div id="notifList"></div>
     </div>
 
-    <!-- LOADING OVERLAY para operações async -->
+    <!-- Loader de operações async -->
     <div class="page-loader hidden" id="pageLoader">
       <div class="page-loader-spinner"></div>
     </div>
 
-    <!-- ===== DASHBOARD PAGE ===== -->
+    <!-- ══════════════════════════════════════════════
+         DASHBOARD
+         ══════════════════════════════════════════════ -->
     <section id="page-dashboard" class="page active">
       <div class="page-header">
         <h2 class="page-heading">Visão Geral</h2>
         <div class="month-selector">
           <select id="dashMonth" onchange="updateDashboard()"></select>
-          <select id="dashYear" onchange="updateDashboard()"></select>
+          <select id="dashYear"  onchange="updateDashboard()"></select>
         </div>
       </div>
 
-      <!-- KPI CARDS -->
+      <!-- KPIs -->
       <div class="kpi-grid">
         <div class="kpi-card kpi-entrada">
           <div class="kpi-label">Entradas do Mês</div>
@@ -192,7 +286,7 @@
         </div>
       </div>
 
-      <!-- CHARTS -->
+      <!-- Gráficos -->
       <div class="charts-grid">
         <div class="chart-card chart-wide">
           <div class="chart-header"><h3>Entradas × Saídas por Mês</h3></div>
@@ -208,35 +302,32 @@
         </div>
       </div>
 
-      <!-- RECENT MOVEMENTS -->
+      <!-- Movimentos recentes -->
       <div class="recent-card">
         <div class="card-header-row">
           <h3>Movimentos Recentes</h3>
           <button class="btn-ghost btn-sm" onclick="navigate('entradas')">Ver tudo</button>
         </div>
-        <!-- Mobile cards view -->
         <div id="recentCards" class="mobile-cards"></div>
-        <!-- Desktop table view -->
         <div class="table-wrap desktop-only">
           <table class="data-table">
-            <thead>
-              <tr><th>Data</th><th>Descrição</th><th>Tipo</th><th>Valor</th></tr>
-            </thead>
+            <thead><tr><th>Data</th><th>Descrição</th><th>Tipo</th><th>Valor</th></tr></thead>
             <tbody id="recentBody"></tbody>
           </table>
         </div>
       </div>
     </section>
 
-    <!-- ===== ENTRADAS PAGE ===== -->
+    <!-- ══════════════════════════════════════════════
+         ENTRADAS
+         ══════════════════════════════════════════════ -->
     <section id="page-entradas" class="page">
       <div class="page-header">
         <h2 class="page-heading">Entradas</h2>
         <button class="btn-gold" onclick="openModal('modalEntrada')">+ Nova</button>
       </div>
-
       <div class="filters-bar">
-        <input type="search" id="searchEntrada" placeholder="Buscar cliente ou procedimento..." oninput="renderEntradas()">
+        <input type="search" id="searchEntrada" placeholder="Buscar cliente ou procedimento…" oninput="renderEntradas()">
         <div class="filter-row">
           <input type="date" id="filterEntradaFrom" onchange="renderEntradas()">
           <span class="filter-sep">até</span>
@@ -249,10 +340,7 @@
           <button class="btn-ghost btn-sm" onclick="clearFiltersEntrada()">Limpar</button>
         </div>
       </div>
-
-      <!-- Mobile cards -->
       <div id="entradasCards" class="mobile-cards mobile-only"></div>
-      <!-- Desktop table -->
       <div class="table-wrap desktop-only">
         <table class="data-table">
           <thead>
@@ -272,15 +360,16 @@
       <div class="table-footer" id="entradasFooter"></div>
     </section>
 
-    <!-- ===== SAIDAS PAGE ===== -->
+    <!-- ══════════════════════════════════════════════
+         SAÍDAS
+         ══════════════════════════════════════════════ -->
     <section id="page-saidas" class="page">
       <div class="page-header">
         <h2 class="page-heading">Saídas</h2>
         <button class="btn-gold" onclick="openModal('modalSaida')">+ Nova</button>
       </div>
-
       <div class="filters-bar">
-        <input type="search" id="searchSaida" placeholder="Buscar descrição..." oninput="renderSaidas()">
+        <input type="search" id="searchSaida" placeholder="Buscar descrição…" oninput="renderSaidas()">
         <div class="filter-row">
           <input type="date" id="filterSaidaFrom" onchange="renderSaidas()">
           <span class="filter-sep">até</span>
@@ -291,15 +380,13 @@
             <option value="">Todas as categorias</option>
             <option>Produtos</option><option>Equipamentos</option><option>Aluguel</option>
             <option>Água</option><option>Energia</option><option>Internet</option>
-            <option>Marketing</option><option>Funcionários</option><option>Impostos</option><option>Outros</option>
+            <option>Marketing</option><option>Funcionários</option><option>Impostos</option>
+            <option>Outros</option>
           </select>
           <button class="btn-ghost btn-sm" onclick="clearFiltersSaida()">Limpar</button>
         </div>
       </div>
-
-      <!-- Mobile cards -->
       <div id="saidasCards" class="mobile-cards mobile-only"></div>
-      <!-- Desktop table -->
       <div class="table-wrap desktop-only">
         <table class="data-table">
           <thead>
@@ -319,7 +406,9 @@
       <div class="table-footer" id="saidasFooter"></div>
     </section>
 
-    <!-- ===== AGENDA PAGE ===== -->
+    <!-- ══════════════════════════════════════════════
+         AGENDA
+         ══════════════════════════════════════════════ -->
     <section id="page-agenda" class="page">
       <div class="page-header">
         <h2 class="page-heading">Agenda</h2>
@@ -337,7 +426,9 @@
       </div>
     </section>
 
-    <!-- ===== RELATORIOS PAGE ===== -->
+    <!-- ══════════════════════════════════════════════
+         RELATÓRIOS
+         ══════════════════════════════════════════════ -->
     <section id="page-relatorios" class="page">
       <div class="page-header">
         <h2 class="page-heading">Relatórios</h2>
@@ -365,7 +456,6 @@
           <button class="btn-gold" onclick="generateReport()">Gerar Relatório</button>
         </div>
       </div>
-
       <div id="reportResult" class="hidden">
         <div class="report-summary">
           <div class="kpi-card kpi-entrada"><div class="kpi-label">Total Entradas</div><div class="kpi-value" id="rptEntradas"></div></div>
@@ -373,7 +463,7 @@
           <div class="kpi-card kpi-lucro"><div class="kpi-label">Lucro do Período</div><div class="kpi-value" id="rptLucro"></div></div>
         </div>
         <div class="export-bar">
-          <button class="btn-gold" onclick="exportPDF()">📄 Exportar PDF</button>
+          <button class="btn-gold"    onclick="exportPDF()">📄 Exportar PDF</button>
           <button class="btn-outline" onclick="exportExcel()">📊 Exportar CSV</button>
         </div>
         <h3 class="section-title">Entradas no Período</h3>
@@ -392,11 +482,15 @@
         </div>
       </div>
     </section>
-  </main>
-</div>
 
-<!-- ============== MODALS ============== -->
-<!-- ENTRADA MODAL -->
+  </main><!-- /main-content -->
+</div><!-- /app -->
+
+<!-- ══════════════════════════════════════════════════════
+     MODAIS
+     ══════════════════════════════════════════════════════ -->
+
+<!-- Modal Entrada -->
 <div class="modal-overlay hidden" id="modalEntrada">
   <div class="modal">
     <div class="modal-header">
@@ -422,7 +516,7 @@
       <div class="form-row">
         <div class="form-group">
           <label>Procedimento *</label>
-          <input type="text" id="entradaProcedimento" placeholder="Ex: Botox..." required list="procList">
+          <input type="text" id="entradaProcedimento" placeholder="Ex: Botox…" required list="procList">
           <datalist id="procList">
             <option value="Botox">
             <option value="Limpeza de Pele">
@@ -446,7 +540,7 @@
       </div>
       <div class="form-group">
         <label>Observações</label>
-        <textarea id="entradaObs" rows="2" placeholder="Notas adicionais..."></textarea>
+        <textarea id="entradaObs" rows="2" placeholder="Notas adicionais…"></textarea>
       </div>
       <div id="entradaError" class="auth-error hidden"></div>
     </div>
@@ -457,7 +551,7 @@
   </div>
 </div>
 
-<!-- SAIDA MODAL -->
+<!-- Modal Saída -->
 <div class="modal-overlay hidden" id="modalSaida">
   <div class="modal">
     <div class="modal-header">
@@ -487,7 +581,8 @@
             <option value="">Selecione</option>
             <option>Produtos</option><option>Equipamentos</option><option>Aluguel</option>
             <option>Água</option><option>Energia</option><option>Internet</option>
-            <option>Marketing</option><option>Funcionários</option><option>Impostos</option><option>Outros</option>
+            <option>Marketing</option><option>Funcionários</option><option>Impostos</option>
+            <option>Outros</option>
           </select>
         </div>
         <div class="form-group">
@@ -502,7 +597,7 @@
       </div>
       <div class="form-group">
         <label>Observações</label>
-        <textarea id="saidaObs" rows="2" placeholder="Notas adicionais..."></textarea>
+        <textarea id="saidaObs" rows="2" placeholder="Notas adicionais…"></textarea>
       </div>
       <div id="saidaError" class="auth-error hidden"></div>
     </div>
@@ -513,7 +608,7 @@
   </div>
 </div>
 
-<!-- AGENDA MODAL -->
+<!-- Modal Agenda -->
 <div class="modal-overlay hidden" id="modalAgenda">
   <div class="modal">
     <div class="modal-header">
@@ -522,11 +617,9 @@
     </div>
     <div class="modal-body">
       <input type="hidden" id="agendaId">
-      <div class="form-row">
-        <div class="form-group">
-          <label>Data e Hora *</label>
-          <input type="datetime-local" id="agendaDataHora" required>
-        </div>
+      <div class="form-group">
+        <label>Data e Hora *</label>
+        <input type="datetime-local" id="agendaDataHora" required>
       </div>
       <div class="form-group">
         <label>Cliente *</label>
@@ -534,11 +627,11 @@
       </div>
       <div class="form-group">
         <label>Procedimento *</label>
-        <input type="text" id="agendaProcedimento" placeholder="Ex: Botox..." required list="procList">
+        <input type="text" id="agendaProcedimento" placeholder="Ex: Botox…" required list="procList">
       </div>
       <div class="form-group">
         <label>Observações</label>
-        <textarea id="agendaObs" rows="2" placeholder="Notas..."></textarea>
+        <textarea id="agendaObs" rows="2" placeholder="Notas…"></textarea>
       </div>
       <div id="agendaError" class="auth-error hidden"></div>
     </div>
@@ -549,7 +642,7 @@
   </div>
 </div>
 
-<!-- RECIBO MODAL -->
+<!-- Modal Recibo -->
 <div class="modal-overlay hidden" id="modalRecibo">
   <div class="modal modal-sm">
     <div class="modal-header">
@@ -557,8 +650,8 @@
       <button class="btn-icon" onclick="closeModal('modalRecibo')">✕</button>
     </div>
     <div class="modal-body">
-      <p style="font-size:.9rem;color:var(--text-muted);margin-bottom:.5rem">Recibo para:</p>
-      <div id="reciboInfo" style="font-size:.95rem;line-height:1.8;"></div>
+      <p style="font-size:.85rem;color:var(--text-muted);margin-bottom:.5rem">Recibo para:</p>
+      <div id="reciboInfo" style="font-size:.95rem;line-height:2"></div>
     </div>
     <div class="modal-footer">
       <button class="btn-ghost" onclick="closeModal('modalRecibo')">Fechar</button>
@@ -567,7 +660,7 @@
   </div>
 </div>
 
-<!-- CONFIRM MODAL -->
+<!-- Modal Confirmar Exclusão -->
 <div class="modal-overlay hidden" id="modalConfirm">
   <div class="modal modal-sm">
     <div class="modal-header">
@@ -575,7 +668,7 @@
       <button class="btn-icon" onclick="closeModal('modalConfirm')">✕</button>
     </div>
     <div class="modal-body">
-      <p id="confirmMsg">Tem certeza que deseja excluir este registro?</p>
+      <p id="confirmMsg">Tem certeza? Esta ação não pode ser desfeita.</p>
     </div>
     <div class="modal-footer">
       <button class="btn-ghost" onclick="closeModal('modalConfirm')">Cancelar</button>
@@ -584,10 +677,10 @@
   </div>
 </div>
 
-<!-- TOAST -->
+<!-- Toast -->
 <div id="toast" class="toast hidden"></div>
 
-<!-- PWA Install Banner -->
+<!-- Banner PWA -->
 <div id="pwaInstallBanner" class="pwa-banner hidden">
   <div class="pwa-banner-text">
     <strong>Instalar ClinicFinance</strong>
